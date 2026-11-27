@@ -50,6 +50,12 @@
         </div>
 
         <div id="errorContainer"></div>
+        <div class="circulation-boost-bar" id="circulationBoostBar" style="display:flex;align-items:center;gap:10px;margin:10px 0;padding:10px 14px;border:1px solid var(--border,#444);border-radius:8px;background:rgba(128,128,128,0.08);">
+            <span style="font-weight:600;">♨️ WW-Zirkulation</span>
+            <button id="boost30Btn" type="button" style="cursor:pointer;padding:6px 12px;border-radius:6px;border:1px solid #2e7d32;background:#2e7d32;color:#fff;">Zirkulation 30 Min</button>
+            <button id="boostStopBtn" type="button" disabled style="cursor:pointer;padding:6px 12px;border-radius:6px;border:1px solid #b71c1c;background:transparent;color:#b71c1c;">Jetzt stoppen</button>
+            <span id="boostStatus" style="opacity:0.85;">Bereit — Zeitplan wird nicht verändert</span>
+        </div>
         <div id="dashboardContent" class="loading">
             <div class="spinner"></div>
             <p>Lade Dashboard-Daten...</p>
@@ -67,5 +73,6 @@
     <script src="/static/js/dashboard-render-schedule.js"></script>
     <script src="/static/js/dashboard-temperature-chart.js"></script>
     <script src="/static/js/dashboard-controls.js"></script>
+    <script src="/static/js/circulation-boost.js"></script>
 </body>
 </html>

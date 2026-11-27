@@ -237,6 +237,11 @@ func main() {
 	http.HandleFunc("/api/scripts/docs", scriptsDocsHandler)
 	http.HandleFunc("/api/scripts/devices", scriptsDevicesHandler)
 
+	// Circulation boost (macOS read-only fork): the ONLY allowed device write.
+	http.HandleFunc("/api/circulation/boost", circulationBoostHandler)
+	http.HandleFunc("/api/circulation/stop", circulationStopHandler)
+	http.HandleFunc("/api/circulation/status", circulationStatusHandler)
+
 	// Weather for scripts (OpenWeatherMap)
 	http.HandleFunc("/api/weather", weatherHandler)
 	http.HandleFunc("/api/weather/settings/set", weatherSettingsSetHandler)
@@ -266,6 +271,9 @@ func main() {
 		// Start automation scripts
 		StartScriptScheduler()
 
+		// Re-arm or restore an unfinished circulation boost from a previous run
+		initCirculationBoost()
+
 		// Keep the weather cache for scripts up to date
 		StartWeatherRefresh(appCtx)
 	}()
@@ -285,7 +293,7 @@ func main() {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	// Wrap with Basic Auth middleware if configured
-	handler := BasicAuthMiddleware(http.DefaultServeMux)
+	handler := BasicAuthMiddleware(ReadOnlyGuardMiddleware(http.DefaultServeMux))
 
 	// Create HTTP server with explicit configuration
 	server := &http.Server{
@@ -320,6 +328,9 @@ func main() {
 
 	log.Println("Stopping script scheduler...")
 	StopScriptScheduler()
+
+	// If a circulation boost is still active, try to restore the original schedule now
+	shutdownCirculationBoost()
 
 	// Give schedulers time to finish current operations
 	time.Sleep(500 * time.Millisecond)
