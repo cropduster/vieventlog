@@ -439,12 +439,14 @@ func circulationStopHandler(w http.ResponseWriter, r *http.Request) {
 	if state == nil {
 		state = loadBoostState()
 	}
-	boostMu.Unlock()
-	if !boostActive(state) {
+	// Stop erlaubt auch den erneuten Versuch nach restore_failed
+	if state == nil || state.Status == "restored" {
+		boostMu.Unlock()
 		boostWriteJSON(w, http.StatusOK, map[string]interface{}{"success": false, "error": "Kein aktiver Boost — Zeitplan unveraendert"})
 		return
 	}
-	ok := boostDoRestore(state, 1, time.Second)
+	boostMu.Unlock()
+	ok := boostDoRestore(state, 2, 60*time.Second, 4)
 	boostMu.Lock()
 	final := boostCurrent
 	boostMu.Unlock()
@@ -467,10 +469,11 @@ func circulationStatusHandler(w http.ResponseWriter, r *http.Request) {
 		state = loadBoostState()
 	}
 	boostMu.Unlock()
-	if state == nil || !boostActive(state) {
+	if state == nil || state.Status == "restored" {
 		boostWriteJSON(w, http.StatusOK, map[string]interface{}{"status": "idle"})
 		return
 	}
+	// liefert auch restore_failed — die UI muss das von "idle" unterscheiden koennen
 	boostWriteJSON(w, http.StatusOK, map[string]interface{}{
 		"status":    state.Status,
 		"windowEnd": state.WindowEnd.Format(time.RFC3339),
@@ -494,11 +497,38 @@ func boostRestoreTimer(state *BoostState) {
 		return // already restored via stop
 	}
 	boostMu.Unlock()
-	boostDoRestore(state, boostRestoreMaxAttempts, boostRestoreRetryDelay)
+	boostDoRestore(state, boostRestoreMaxAttempts, boostRestoreRetryDelay, 4)
 }
 
-// boostDoRestore re-applies the original schedule and verifies it by read-back.
-func boostDoRestore(state *BoostState, maxAttempts int, retryDelay time.Duration) bool {
+// boostVerify liest den Zeitplan mehrfach verzögert zurück, bis er dem Original
+// entspricht. Die Viessmann-Cloud übernimmt geschriebene Zeitpläne mit ca. 20-90 s
+// Verzögerung; ein sofortiger Read liefert noch den alten Stand (live beobachtet).
+func boostVerify(state *BoostState, accessToken string, reads int) error {
+	var lastErr error
+	for rb := 1; rb <= reads; rb++ {
+		time.Sleep(time.Duration(rb) * 15 * time.Second) // 15s, 30s, 45s, 60s kumuliert
+		info, ferr := boostFetchSchedule(state.Device, accessToken)
+		if ferr != nil {
+			lastErr = fmt.Errorf("verify fetch failed: %w", ferr)
+			continue
+		}
+		want, werr := normalizeSchedule(deepCopySchedule(state.Original), info.Constraints)
+		got, gerr := normalizeSchedule(deepCopySchedule(info.Entries), info.Constraints)
+		if werr != nil || gerr != nil {
+			lastErr = fmt.Errorf("verify normalize failed: want=%v got=%v", werr, gerr)
+			continue
+		}
+		if canonicalSchedule(want) == canonicalSchedule(got) {
+			return nil
+		}
+		lastErr = fmt.Errorf("read-back mismatch (want %s, got %s)", canonicalSchedule(want), canonicalSchedule(got))
+		log.Printf("CIRCULATION BOOST: verify read %d/%d still stale, waiting…", rb, reads)
+	}
+	return lastErr
+}
+
+// boostDoRestore re-applies the original schedule and verifies it by delayed read-back.
+func boostDoRestore(state *BoostState, maxAttempts int, retryDelay time.Duration, verifyReads int) bool {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		boostMu.Lock()
 		state.Status = "restoring"
@@ -510,28 +540,19 @@ func boostDoRestore(state *BoostState, maxAttempts int, retryDelay time.Duration
 		var err error
 		if !exists {
 			err = fmt.Errorf("account token not available")
-		} else {
-			err = boostSetSchedule(state.Device, token.AccessToken, state.Original)
+		} else if err = boostSetSchedule(state.Device, token.AccessToken, state.Original); err == nil {
+			err = boostVerify(state, token.AccessToken, verifyReads)
 		}
 
 		if err == nil {
-			// verify read-back
-			if info, ferr := boostFetchSchedule(state.Device, token.AccessToken); ferr == nil {
-				want, werr := normalizeSchedule(deepCopySchedule(state.Original), info.Constraints)
-				got, gerr := normalizeSchedule(deepCopySchedule(info.Entries), info.Constraints)
-				if werr == nil && gerr == nil && canonicalSchedule(want) == canonicalSchedule(got) {
-					boostMu.Lock()
-					state.Status = "restored"
-					state.LastError = ""
-					_ = persistBoostStateLocked(state)
-					boostMu.Unlock()
-					log.Printf("CIRCULATION BOOST: original schedule restored and VERIFIED (attempt %d)", attempt)
-					return true
-				}
-				err = fmt.Errorf("read-back mismatch (want %s, got %s)", canonicalSchedule(want), canonicalSchedule(got))
-			} else {
-				err = fmt.Errorf("write ok but verify fetch failed: %w", ferr)
-			}
+			boostMu.Lock()
+			state.Status = "restored"
+			state.Attempts = attempt
+			state.LastError = ""
+			_ = persistBoostStateLocked(state)
+			boostMu.Unlock()
+			log.Printf("CIRCULATION BOOST: original schedule restored and VERIFIED (attempt %d)", attempt)
+			return true
 		}
 
 		boostMu.Lock()
@@ -556,15 +577,15 @@ func boostDoRestore(state *BoostState, maxAttempts int, retryDelay time.Duration
 // initCirculationBoost re-arms or completes an unfinished boost after app restart.
 func initCirculationBoost() {
 	state := loadBoostState()
-	if !boostActive(state) {
+	if state == nil || state.Status == "restored" {
 		return
 	}
 	boostMu.Lock()
 	boostCurrent = state
 	boostMu.Unlock()
 	if time.Now().After(state.WindowEnd.Add(boostRestoreBuffer)) {
-		log.Printf("CIRCULATION BOOST: unfinished boost found from %s — restoring now", state.StartedAt.Format("02.01 15:04"))
-		go boostDoRestore(state, boostRestoreMaxAttempts, boostRestoreRetryDelay)
+		log.Printf("CIRCULATION BOOST: unfinished boost (status=%s) from %s — restoring now", state.Status, state.StartedAt.Format("02.01 15:04"))
+		go boostDoRestore(state, boostRestoreMaxAttempts, boostRestoreRetryDelay, 4)
 	} else {
 		log.Printf("CIRCULATION BOOST: unfinished boost found — restore re-armed for %s", state.WindowEnd.Add(boostRestoreBuffer).Format("15:04"))
 		go boostRestoreTimer(state)
@@ -580,7 +601,9 @@ func shutdownCirculationBoost() {
 		return
 	}
 	log.Printf("CIRCULATION BOOST: shutdown with active boost — attempting immediate restore")
-	if !boostDoRestore(state, 1, time.Second) {
+	// 1 Lese-Verifikation nach 15 s; bleibt sie aus, holt initCirculationBoost sie beim
+	// naechsten Start mit voller Verifikationskette nach.
+	if !boostDoRestore(state, 1, time.Second, 1) {
 		log.Printf("CIRCULATION BOOST: shutdown restore incomplete — next app start will retry automatically")
 	}
 }
