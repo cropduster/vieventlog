@@ -332,9 +332,17 @@ func circulationBoostHandler(w http.ResponseWriter, r *http.Request) {
 	if maxEntries <= 0 {
 		maxEntries = 4
 	}
-	boostMode := constraints.DefaultMode
-	if boostMode == "" {
-		boostMode = "on"
+	// Boost-Modus: "on" bevorzugen; DefaultMode des Geraets kann "off" sein und
+	// faellt dann unter die Modes-Einschraenkung (ViGes-Validierung).
+	boostMode := "on"
+	if len(constraints.Modes) > 0 {
+		boostMode = constraints.Modes[0]
+		for _, m := range constraints.Modes {
+			if m == "on" {
+				boostMode = "on"
+				break
+			}
+		}
 	}
 
 	now := time.Now()
