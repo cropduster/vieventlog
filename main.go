@@ -101,6 +101,10 @@ func canBind(host string, port int) bool {
 }
 
 func main() {
+	// Read-only fork: .env aus VICARE_CONFIG_DIR (oder aktuellem Verzeichnis) laden,
+	// bevor Umgebungsvariablen (BIND_ADDRESS, BASIC_AUTH_*) gelesen werden.
+	loadDotEnv()
+
 	// Create application-wide context for graceful shutdown coordination
 	appCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -242,6 +246,9 @@ func main() {
 	http.HandleFunc("/api/circulation/stop", circulationStopHandler)
 	http.HandleFunc("/api/circulation/status", circulationStatusHandler)
 
+	// Server-beenden-Knopf (nur Prozess-Shutdown, kein Geräte-Schreibvorgang)
+	http.HandleFunc("/api/shutdown", serverShutdownHandler)
+
 	// Weather for scripts (OpenWeatherMap)
 	http.HandleFunc("/api/weather", weatherHandler)
 	http.HandleFunc("/api/weather/settings/set", weatherSettingsSetHandler)
@@ -269,7 +276,10 @@ func main() {
 		}
 
 		// Start automation scripts
-		StartScriptScheduler()
+		// READ-ONLY FORK: deaktiviert — Skripte rufen Schreib-Handler in-process auf
+		// (scripts_engine.go aiCallHandler) und wären ein dauerhafter, guard-freier
+		// Schreibkanal. /api/scripts/run|save sind zusaetzlich durch den WriteGuard blockiert.
+		// StartScriptScheduler()
 
 		// Re-arm or restore an unfinished circulation boost from a previous run
 		initCirculationBoost()

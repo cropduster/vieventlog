@@ -176,7 +176,7 @@ func aiChatHandler(w http.ResponseWriter, r *http.Request) {
 	messages := req.Messages
 	scriptAssist := req.ScriptContext != nil
 	persist := settings.PersistChats && !scriptAssist
-	tools := aiAvailableTools(settings.AllowWrite && !scriptAssist)
+	tools := aiAvailableTools(false) // READ-ONLY FORK: Schreibtools immer aus — auch in-process
 	toolByName := map[string]*aiTool{}
 	for i := range tools {
 		toolByName[tools[i].Name] = &tools[i]

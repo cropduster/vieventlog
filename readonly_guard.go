@@ -32,10 +32,18 @@ var readOnlyBlockedPrefixes = []string{
 	"/api/rooms/temperature/set",             // room temperature
 	"/api/rooms/name/set",                    // room rename
 	"/api/test-request",                      // arbitrary API caller (could POST anything)
-	"/api/assistant",                         // AI assistant (has write tool calls)
+	"/api/assistant",                         // AI assistant page
+	"/api/ai/chat",                           // AI chat endpoint — write tools call handlers IN-PROCESS, guard alone is not enough; additionally forced off in ai_chat.go
+	"/api/ai/settings",                       // AI settings incl. allowWrite toggle
+	"/api/scripts/run",                       // script runner — device writes in-process via aiCallHandler
+	"/api/scripts/save",                      // persisted scripts would create a scheduler-driven write channel
+	"/api/scripts/delete",
 	"/api/mcp",                               // MCP server (exposes write tools)
 	"/mcp",                                   // MCP endpoint (all methods)
 }
+
+// readOnlyBlockedMethods are the HTTP methods the guard rejects on blocked prefixes.
+var readOnlyBlockedMethods = map[string]bool{http.MethodPost: true, http.MethodPut: true, http.MethodDelete: true, http.MethodPatch: true}
 
 // ReadOnlyGuardMiddleware wraps an http.Handler and rejects device-write requests.
 func ReadOnlyGuardMiddleware(next http.Handler) http.Handler {
@@ -43,7 +51,7 @@ func ReadOnlyGuardMiddleware(next http.Handler) http.Handler {
 		for _, prefix := range readOnlyBlockedPrefixes {
 			if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix) {
 				// /api/mcp and /mcp are blocked for every method, everything else only for writes
-				if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete || r.URL.Path == "/mcp" || r.URL.Path == "/api/mcp" {
+				if readOnlyBlockedMethods[r.Method] || r.URL.Path == "/mcp" || r.URL.Path == "/api/mcp" {
 					log.Printf("READ-ONLY BUILD: blocked %s %s", r.Method, r.URL.Path)
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusForbidden)

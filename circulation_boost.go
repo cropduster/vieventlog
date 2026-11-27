@@ -60,14 +60,21 @@ type BoostState struct {
 }
 
 var (
-	boostMu      sync.Mutex
-	boostCurrent *BoostState
+	boostMu       sync.Mutex
+	boostCurrent  *BoostState
+	boostInFlight bool // schützt den Boost-Handler gegen parallele Läufe, ohne Lock über Netz-I/O
 )
 
 func boostStateFilePath() string {
 	dir := os.Getenv("VICARE_CONFIG_DIR")
 	if dir == "" {
-		dir = "."
+		// Nie relativ: sonst findet initCirculationBoost die Datei nach einem Start
+		// aus anderem Verzeichnis nicht (QA-Befund 9).
+		if exe, err := os.Executable(); err == nil {
+			dir = filepath.Dir(exe)
+		} else {
+			dir = "."
+		}
 	}
 	return filepath.Join(dir, "circulation_boost_state.json")
 }
@@ -148,7 +155,9 @@ func boostMergeIntervals(in []boostInterval, boostMode string) []boostInterval {
 		if cur.end <= cur.start {
 			continue
 		}
-		if n := len(out); n > 0 && cur.start <= out[n-1].end {
+		// Nur echte Überlappung (Gerät verbietet sie) oder Lücke=0 bei gleichem Modus mergen;
+		// aneinandergrenzende Fenster unterschiedlichen Modus getrennt lassen (QA-Befund 6).
+		if n := len(out); n > 0 && (cur.start < out[n-1].end || (cur.start == out[n-1].end && cur.mode == out[n-1].mode)) {
 			if cur.end > out[n-1].end {
 				out[n-1].end = cur.end
 			}
@@ -196,6 +205,33 @@ func canonicalSchedule(s map[string][]ScheduleEntry) string {
 	return string(data)
 }
 
+// boostCanonicalDay normalisiert einen Tagesplan zu sortierten "start-end-mode"-Tripeln
+// (Modus "" => "on", ohne Position) für den toleranten Soll/Ist-Vergleich.
+func boostCanonicalDay(entries []ScheduleEntry) []string {
+	out := make([]string, 0, len(entries))
+	for _, e := range entries {
+		mode := e.Mode
+		if mode == "" {
+			mode = "on"
+		}
+		out = append(out, e.Start+"-"+e.End+"-"+mode)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func boostCanonicalWeek(s map[string][]ScheduleEntry) string {
+	days := make([]string, 0, len(s))
+	for day, entries := range s {
+		if len(entries) == 0 {
+			continue
+		}
+		days = append(days, day+":"+strings.Join(boostCanonicalDay(entries), ","))
+	}
+	sort.Strings(days)
+	return strings.Join(days, "|")
+}
+
 // ---------- Viessmann API ----------
 
 func boostSetSchedule(ids boostDeviceIDs, accessToken string, schedule map[string][]ScheduleEntry) error {
@@ -238,7 +274,10 @@ func boostSetSchedule(ids boostDeviceIDs, accessToken string, schedule map[strin
 }
 
 func boostFetchSchedule(ids boostDeviceIDs, accessToken string) (*ScheduleInfo, error) {
-	features, err := fetchFeaturesWithCustomCache(ids.InstallationID, ids.GatewaySerial, ids.DeviceID, accessToken, 0)
+	// Bewusst OHNE fetchFeaturesWithCustomCache: dessen Still-Fallback auf alten Cache
+	// könnte ein veraltetes Original liefern und boostVerify mit Cache-Daten bestehen
+	// (QA-Befund 4).
+	features, err := fetchFeaturesForDevice(ids.InstallationID, ids.GatewaySerial, ids.DeviceID, accessToken)
 	if err != nil {
 		return nil, fmt.Errorf("features fetch failed: %w", err)
 	}
@@ -268,7 +307,9 @@ func resolveBoostDevice(req boostDeviceIDs) (boostDeviceIDs, error) {
 		return req, fmt.Errorf("kein Heizgeraet gefunden (Account nicht eingeloggt?)")
 	}
 	if len(devs) > 1 {
-		log.Printf("CIRCULATION BOOST: %d heating devices found, using first (%s / %s)", len(devs), devs[0].InstallationName, devs[0].ModelID)
+		// Nicht blind devs[0] nehmen (QA-Befund 17): falsche Installation waer ein
+		// Schreibvorgang auf dem falschen Geraet.
+		return req, fmt.Errorf("%d Heizgeraete gefunden — Geraet bitte explizit angeben (accountId/installationId/gatewaySerial/deviceId)", len(devs))
 	}
 	d := devs[0]
 	return boostDeviceIDs{AccountID: d.AccountID, InstallationID: d.InstallationID, GatewaySerial: d.GatewaySerial, DeviceID: d.DeviceID}, nil
@@ -294,14 +335,24 @@ func circulationBoostHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	boostMu.Lock()
-	defer boostMu.Unlock()
 	if boostActive(boostCurrent) {
+		boostMu.Unlock()
 		boostWriteJSON(w, http.StatusConflict, map[string]interface{}{
 			"success": false,
 			"error":   fmt.Sprintf("Boost laeuft bereits bis %s — erst stoppen oder warten", boostCurrent.WindowEnd.Format("15:04")),
 		})
 		return
 	}
+	if boostInFlight {
+		boostMu.Unlock()
+		boostWriteJSON(w, http.StatusConflict, map[string]interface{}{"success": false, "error": "Ein weiterer Boost-Vorgang laeuft gerade — kurz warten"})
+		return
+	}
+	boostInFlight = true
+	boostMu.Unlock()
+	// Kein Lock über die folgende Netz-I/O halten (QA-Befund 5): /status und /stop
+	// duerfen nicht bis zu 60 s blockieren.
+	defer func() { boostMu.Lock(); boostInFlight = false; boostMu.Unlock() }()
 
 	ids, err := resolveBoostDevice(req.boostDeviceIDs)
 	if err != nil {
@@ -360,6 +411,7 @@ func circulationBoostHandler(w http.ResponseWriter, r *http.Request) {
 	if endMin > 1440 {
 		endMin = 1440 // clamp at midnight; window may be shorter than requested
 	}
+	endMin = (endMin / res) * res // auf Raster abrunden (25 min = 500:50 fuehrte zu Validierungs-500, QA-Befund 7)
 	if endMin-startMin < res {
 		boostWriteJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "error": "Fenster vor Mitternacht zu klein — spaeter erneut versuchen"})
 		return
@@ -401,16 +453,36 @@ func circulationBoostHandler(w http.ResponseWriter, r *http.Request) {
 		Status:      "boosted",
 	}
 	// Persist BEFORE writing to the device (crash between the two is recoverable).
-	if err := persistBoostStateLocked(state); err != nil {
-		boostWriteJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "state file: " + err.Error()})
+	boostMu.Lock()
+	persistErr := persistBoostStateLocked(state)
+	boostMu.Unlock()
+	if persistErr != nil {
+		boostWriteJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": "state file: " + persistErr.Error()})
 		return
 	}
 
 	if err := boostSetSchedule(ids, token.AccessToken, boosted); err != nil {
-		boostCurrent = nil
-		os.Remove(boostStateFilePath())
-		log.Printf("CIRCULATION BOOST: write FAILED, nothing changed on device: %v", err)
-		boostWriteJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": "Schreibversuch fehlgeschlagen, Anlage unveraendert: " + err.Error()})
+		if strings.Contains(err.Error(), "Viessmann API status 4") {
+			// Einduetige 4xx-Ablehnung: die Cloud hat nichts angenommen — State verwerfen.
+			boostMu.Lock()
+			if boostCurrent == state {
+				boostCurrent = nil
+			}
+			boostMu.Unlock()
+			os.Remove(boostStateFilePath())
+			log.Printf("CIRCULATION BOOST: write rejected (4xx), nothing changed on device: %v", err)
+			boostWriteJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": "Schreibversuch von der API abgelehnt, Anlage unveraendert: " + err.Error()})
+			return
+		}
+		// Unklar (Netzwerkfehler, Timeout, 5xx): die Cloud kann die Schreibung
+		// angenommen haben. Backup behalten und Sicherheits-Restore einplanen
+		// (QA-Befund 3, kritisch: sonst verlorenes Original bei timeout).
+		boostMu.Lock()
+		state.LastError = err.Error()
+		boostMu.Unlock()
+		log.Printf("CIRCULATION BOOST: write result UNCLEAR, arming safety restore: %v", err)
+		go boostRestoreTimer(state)
+		boostWriteJSON(w, http.StatusBadGateway, map[string]interface{}{"success": false, "error": "Schreibstatus unklar (Netzwerk/Timeout) — Sicherheits-Restore eingeplant, Statusseite beobachten: " + err.Error()})
 		return
 	}
 
@@ -435,18 +507,21 @@ func circulationStopHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	boostMu.Lock()
-	state := boostCurrent
-	if state == nil {
-		state = loadBoostState()
+	if boostCurrent == nil {
+		boostCurrent = loadBoostState()
 	}
 	// Stop erlaubt auch den erneuten Versuch nach restore_failed
-	if state == nil || state.Status == "restored" {
+	if boostCurrent == nil || boostCurrent.Status == "restored" {
 		boostMu.Unlock()
 		boostWriteJSON(w, http.StatusOK, map[string]interface{}{"success": false, "error": "Kein aktiver Boost — Zeitplan unveraendert"})
 		return
 	}
+	state := boostCurrent
 	boostMu.Unlock()
-	ok := boostDoRestore(state, 2, 60*time.Second, 4)
+	// Synchroner Stopp: POST + 2 Verifikations-Lesungen (15 s/45 s) ≈ max. 1 Minute.
+	// Scheitert die Verifikation, bleibt restore_failed als retryfaehiger Zustand —
+	// Stop-Knopf erneut druecken oder App-Neustart (init) versucht es vollstaendig.
+	ok := boostDoRestore(state, 1, time.Second, 2)
 	boostMu.Lock()
 	final := boostCurrent
 	boostMu.Unlock()
@@ -463,23 +538,26 @@ func circulationStopHandler(w http.ResponseWriter, r *http.Request) {
 
 // circulationStatusHandler handles GET /api/circulation/status
 func circulationStatusHandler(w http.ResponseWriter, r *http.Request) {
+	// Lesen und Kopieren unter Lock (Data-Race QA-Befund 12); geladenen State promoten (13).
 	boostMu.Lock()
-	state := boostCurrent
-	if state == nil {
-		state = loadBoostState()
+	if boostCurrent == nil {
+		boostCurrent = loadBoostState()
+	}
+	var payload map[string]interface{}
+	switch {
+	case boostCurrent == nil || boostCurrent.Status == "restored":
+		payload = map[string]interface{}{"status": "idle"}
+	default:
+		// liefert auch restore_failed — die UI muss das von "idle" unterscheiden koennen
+		payload = map[string]interface{}{
+			"status":    boostCurrent.Status,
+			"windowEnd": boostCurrent.WindowEnd.Format(time.RFC3339),
+			"attempts":  boostCurrent.Attempts,
+			"lastError": boostCurrent.LastError,
+		}
 	}
 	boostMu.Unlock()
-	if state == nil || state.Status == "restored" {
-		boostWriteJSON(w, http.StatusOK, map[string]interface{}{"status": "idle"})
-		return
-	}
-	// liefert auch restore_failed — die UI muss das von "idle" unterscheiden koennen
-	boostWriteJSON(w, http.StatusOK, map[string]interface{}{
-		"status":    state.Status,
-		"windowEnd": state.WindowEnd.Format(time.RFC3339),
-		"attempts":  state.Attempts,
-		"lastError": state.LastError,
-	})
+	boostWriteJSON(w, http.StatusOK, payload)
 }
 
 // ---------- restore machinery ----------
@@ -512,16 +590,15 @@ func boostVerify(state *BoostState, accessToken string, reads int) error {
 			lastErr = fmt.Errorf("verify fetch failed: %w", ferr)
 			continue
 		}
-		want, werr := normalizeSchedule(deepCopySchedule(state.Original), info.Constraints)
-		got, gerr := normalizeSchedule(deepCopySchedule(info.Entries), info.Constraints)
-		if werr != nil || gerr != nil {
-			lastErr = fmt.Errorf("verify normalize failed: want=%v got=%v", werr, gerr)
-			continue
-		}
-		if canonicalSchedule(want) == canonicalSchedule(got) {
+		// Vergleich entpannt (QA-Befund 14): tageweise Start-Ende-Modus, Modus "" => "on",
+		// ohne Position und ohne strenge Raster-Validierung — das Geraet darf den
+		// semantisch gleichen Plan anders liefern.
+		want := boostCanonicalWeek(state.Original)
+		got := boostCanonicalWeek(info.Entries)
+		if want == got {
 			return nil
 		}
-		lastErr = fmt.Errorf("read-back mismatch (want %s, got %s)", canonicalSchedule(want), canonicalSchedule(got))
+		lastErr = fmt.Errorf("read-back mismatch (want %s, got %s)", want, got)
 		log.Printf("CIRCULATION BOOST: verify read %d/%d still stale, waiting…", rb, reads)
 	}
 	return lastErr
@@ -557,7 +634,8 @@ func boostDoRestore(state *BoostState, maxAttempts int, retryDelay time.Duration
 
 		boostMu.Lock()
 		state.LastError = err.Error()
-		state.Status = "boosted"
+		// Status bleibt "restoring" — UI zeigt weiter den ausstehenden Restore an und
+		// ein neuer Boost bleibt gesperrt (QA-Befund 8).
 		_ = persistBoostStateLocked(state)
 		boostMu.Unlock()
 		log.Printf("CIRCULATION BOOST: restore attempt %d/%d failed: %v", attempt, maxAttempts, err)
@@ -595,6 +673,9 @@ func initCirculationBoost() {
 // shutdownCirculationBoost makes one synchronous restore attempt on app shutdown.
 func shutdownCirculationBoost() {
 	boostMu.Lock()
+	if boostCurrent == nil {
+		boostCurrent = loadBoostState() // Fallback fuer SIGTERM kurz nach Start (QA-Befund 10)
+	}
 	state := boostCurrent
 	boostMu.Unlock()
 	if !boostActive(state) {

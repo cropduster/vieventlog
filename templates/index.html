@@ -604,6 +604,7 @@
                     {{end}}
                 </div>
                 <div style="display: flex; gap: 10px;">
+                    <button id="serverStopBtn" type="button" style="cursor:pointer;padding:6px 12px;border-radius:6px;border:1px solid #b71c1c;background:#b71c1c;color:#fff;font-weight:600;">⏻ Server beenden</button>
                     <a href="/smartclimate" class="header-link">🏠 SmartClimate</a>
                     <a href="/vitovent" class="header-link">🌬️ Vitovent</a>
                     <a href="/vitocharge" class="header-link">⚡ Vitocharge</a>
@@ -2289,5 +2290,6 @@ ${formatEventBody(event.body)}
             await loadEvents();
         };
     </script>
+    <script src="/static/js/server-stop.js"></script>
 </body>
 </html>
