@@ -199,9 +199,17 @@ func canonicalSchedule(s map[string][]ScheduleEntry) string {
 // ---------- Viessmann API ----------
 
 func boostSetSchedule(ids boostDeviceIDs, accessToken string, schedule map[string][]ScheduleEntry) error {
+	// Die Viessmann-API lehnt leere Tage ab ("Entry 'sat' is empty.") — leere
+	// Wochentage werden komplett weggelassen, das ist die von der API erwartete Form.
+	clean := make(map[string][]ScheduleEntry, len(schedule))
+	for day, entries := range schedule {
+		if len(entries) > 0 {
+			clean[day] = entries
+		}
+	}
 	url := fmt.Sprintf("https://api.viessmann-climatesolutions.com/iot/v2/features/installations/%s/gateways/%s/devices/%s/features/%s/commands/setSchedule",
 		ids.InstallationID, ids.GatewaySerial, ids.DeviceID, circulationScheduleFeature)
-	jsonBody, err := json.Marshal(map[string]interface{}{"newSchedule": schedule})
+	jsonBody, err := json.Marshal(map[string]interface{}{"newSchedule": clean})
 	if err != nil {
 		return err
 	}
