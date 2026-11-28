@@ -235,13 +235,18 @@ func boostCanonicalWeek(s map[string][]ScheduleEntry) string {
 // ---------- Viessmann API ----------
 
 func boostSetSchedule(ids boostDeviceIDs, accessToken string, schedule map[string][]ScheduleEntry) error {
-	// Die Viessmann-API lehnt leere Tage ab ("Entry 'sat' is empty.") — leere
-	// Wochentage werden komplett weggelassen, das ist die von der API erwartete Form.
-	clean := make(map[string][]ScheduleEntry, len(schedule))
-	for day, entries := range schedule {
-		if len(entries) > 0 {
-			clean[day] = entries
+	// SEMANTIK (28.11.2026, Live-Beweis + Home-Assistant-Quellcode water_heater.py):
+	// setSchedule ist pro Wochentag ein UPSERT — ein weggelassener Tag bleibt
+	// unveraendert. Ein Tag wird nur mit leerem Array [] geloescht; null (nil-Slice)
+	// lehnt die API mit "Entry 'sat' is empty" ab. Leere Tage daher IMMER als []
+	// mitsenden, sonst kann ein Restore ein zuvor gesetztes Fenster nie entfernen.
+	clean := make(map[string][]ScheduleEntry, 7)
+	for _, day := range []string{"mon", "tue", "wed", "thu", "fri", "sat", "sun"} {
+		entries := schedule[day]
+		if entries == nil {
+			entries = []ScheduleEntry{}
 		}
+		clean[day] = entries
 	}
 	url := fmt.Sprintf("https://api.viessmann-climatesolutions.com/iot/v2/features/installations/%s/gateways/%s/devices/%s/features/%s/commands/setSchedule",
 		ids.InstallationID, ids.GatewaySerial, ids.DeviceID, circulationScheduleFeature)
