@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -75,5 +76,25 @@ func loadDotEnv() {
 			continue
 		}
 		os.Setenv(key, val)
+	}
+}
+
+// serveTLSRedirect laeuft auf redirAddr (Klartext-HTTP) und sendet 301 auf die
+// TLS-Adresse desselben Hosts — damit http://-Eingaben am Handy trotzdem landen.
+func serveTLSRedirect(redirAddr, tlsAddr string) {
+	_, tlsPort, err := net.SplitHostPort(tlsAddr)
+	if err != nil {
+		log.Printf("TLS-Redirect: TLS-Adresse unlesbar (%v) — Redirect deaktiviert", err)
+		return
+	}
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, herr := net.SplitHostPort(r.Host)
+		if herr != nil {
+			host = r.Host
+		}
+		http.Redirect(w, r, "https://"+net.JoinHostPort(host, tlsPort)+r.URL.RequestURI(), http.StatusPermanentRedirect)
+	})
+	if err := http.ListenAndServe(redirAddr, h); err != nil && err != http.ErrServerClosed {
+		log.Printf("TLS-Redirect-Server beendet: %v", err)
 	}
 }

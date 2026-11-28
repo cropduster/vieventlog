@@ -295,6 +295,11 @@ func main() {
 		bindAddress = "0.0.0.0:" + port
 	}
 
+	// TLS (Fork-Erweiterung, 28.11.2026): mit TLS_CERT + TLS_KEY wird HTTPS auf
+	// BIND_ADDRESS ausgeliefert; TLS_REDIRECT (host:port) startet zusaetzlich
+	// einen reinen HTTP-301-Redirect-Listener (handy fuer http://-Fehleingaben).
+	tlsCert, tlsKey := os.Getenv("TLS_CERT"), os.Getenv("TLS_KEY")
+
 	// Try to bind to the address, with fallback for port conflicts (e.g., macOS AirPlay)
 	finalBindAddress, userURL := tryBindAddress(bindAddress)
 
@@ -314,6 +319,17 @@ func main() {
 	// Run server in goroutine
 	go func() {
 		log.Printf("Starting Event Viewer")
+		if tlsCert != "" && tlsKey != "" {
+			log.Printf("Open your browser at: %s", strings.Replace(userURL, "http://", "https://", 1))
+			log.Printf("TLS aktiv (Cert: %s)", tlsCert)
+			if redir := os.Getenv("TLS_REDIRECT"); redir != "" {
+				go serveTLSRedirect(redir, finalBindAddress)
+			}
+			if err := server.ListenAndServeTLS(tlsCert, tlsKey); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("Server error: %v", err)
+			}
+			return
+		}
 		log.Printf("Open your browser at: %s", userURL)
 		log.Printf("Press Ctrl+C to stop gracefully")
 
